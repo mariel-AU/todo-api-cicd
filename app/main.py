@@ -18,7 +18,7 @@ def create_app():
 
     @app.get("/")
     def home():
-        return jsonify(message="To-Do List API", endpoints=["/health", "/tasks"])
+        return jsonify(message="To-Do List API v2", endpoints=["/health", "/tasks"])
 
     @app.get("/health")
     def health():
