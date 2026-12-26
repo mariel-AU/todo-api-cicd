@@ -1,0 +1,83 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # adds the manual "Run workflow" button
+
+# Never run two pipelines for the same branch at once.
+concurrency:
+  group: cicd-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 1. Run tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Unit tests
+        run: pytest tests/unit -v
+      - name: Integration tests
+        run: pytest tests/integration -v
+
+  build:
+    name: 2. Build Docker image
+    needs: test # if a test fails, the pipeline stops here
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set image name (must be lowercase)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Build image
+        run: docker build --build-arg APP_VERSION="$GITHUB_SHA" -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
+      - name: Check that the container starts
+        run: |
+          docker run -d --name api -p 8000:8000 "$IMAGE:$GITHUB_SHA"
+          curl --fail --silent --show-error --retry 10 --retry-delay 2 --retry-all-errors http://localhost:8000/health
+      - name: Save image to GitHub Container Registry
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+  deploy:
+    name: 3. Deploy and verify
+    needs: build
+    # Gate: main branch only, and only after Render has been set up.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.RENDER_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tell Render to deploy the new image
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then echo "::error::Add the RENDER_DEPLOY_HOOK secret"; exit 1; fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          curl --fail --silent --show-error --get --data-urlencode "imgURL=$IMAGE" "$HOOK"
+      - name: Health check (wait until the new version is live)
+        env:
+          URL: ${{ vars.RENDER_URL }}
+        run: |
+          for i in $(seq 1 40); do
+            BODY=$(curl --silent --max-time 15 "${URL%/}/health" || true)
+            echo "Try $i: $BODY"
+            if echo "$BODY" | grep -q "$GITHUB_SHA"; then echo "New version is live"; exit 0; fi
+            sleep 15
+          done
+          echo "::error::The new version did not go live in time"
+          exit 1
